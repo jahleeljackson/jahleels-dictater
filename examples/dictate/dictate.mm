@@ -12,14 +12,24 @@
 //   open build/bin/Dictate.app
 //
 // Pass a ggml model path as the first argument, or set DICTATE_MODEL.
-// --self-test checks the Fn gesture state machine, list formatting, and
-// spoken self-corrections, then exits.
+// --self-test checks the Fn gesture state machine, the offline formatter, and
+// the smart-rewrite request builder, then exits.
 //
-// Before paste, a grocery-style series becomes a bullet list, "first / second /
-// third" and "number one / number two" become a numbered list, and a correction
-// ("I mean", "that's a mistake", "scratch that") keeps the revised wording.
+// The local model supplies the words. A remote instruct model then rewrites
+// them: tone stays, a self-correction replaces the phrase it fixes, and a list
+// is used only when the speaker is enumerating. Paste is still due within a
+// second of release. A transcription model is the wrong call for that edit,
+// and uploading the audio would spend the second. The rewrite is a short text
+// request on whatever budget local transcription has not used. If it misses
+// the deadline, or no key is set, DictationFormat is the fallback.
+//
+// Put a Groq key (gsk_...) in ~/Library/Application Support/Dictate/api_key,
+// or set GROQ_API_KEY. That path uses qwen/qwen3.8-27b with reasoning off.
+// OPENAI_API_KEY uses gpt-6-luna with reasoning off. DICTATE_SMART_MODEL and
+// DICTATE_SMART_URL override the endpoint.
 
 #import "DictationFormat.h"
+#import "SmartRewrite.h"
 #import "WhisperEngine.h"
 
 #include "whisper.h"
@@ -619,6 +629,7 @@ static std::vector<float> ResampleMono16k(const float *source, size_t count, dou
     [self makeStatusItem];
     [self makePanel];
     _engine = [[WhisperEngine alloc] initWithModelPath:_modelPath];
+    [SmartRewrite warm];
     [self promptForPermissions];
     [self installEventTap];
     if (_eventTap == nullptr) {
@@ -828,6 +839,8 @@ static CGEventRef DictateTapCallback(CGEventTapProxy proxy, CGEventType type, CG
 - (void)dispatchEvent:(DictateEvent)event {
     DictateActions actions = _machine.handle(event);
     if (actions.beginCapture) {
+        // The handshake finishes while they are still talking, so it is not part of the paste budget.
+        [SmartRewrite warm];
         NSString *failure = nil;
         if (![self startCapture:&failure]) {
             NSLog(@"Dictate did not start: %@", failure ?: @"microphone unavailable");
@@ -863,6 +876,7 @@ static CGEventRef DictateTapCallback(CGEventTapProxy proxy, CGEventType type, CG
         _level.store(0.0f);
         [self stopAudioEngine];
         const uint64_t epoch = actions.epoch;
+        const double submittedAt = CACurrentMediaTime();
         // Resample after the event tap returns so a long recording cannot disable the tap.
         dispatch_async(dispatch_get_main_queue(), ^{
             const float *samples = raw.length > 0 ? (const float *)raw.bytes : nullptr;
@@ -871,18 +885,45 @@ static CGEventRef DictateTapCallback(CGEventTapProxy proxy, CGEventType type, CG
             NSData *encoded = pcm.empty() ? [NSData data]
                                           : [NSData dataWithBytes:pcm.data() length:pcm.size() * sizeof(float)];
             [self->_engine transcribePCM:encoded completion:^(NSString *text) {
-                [self finishTranscript:text epoch:epoch];
+                [self deliverTranscript:text epoch:epoch submittedAt:submittedAt];
             }];
         });
     }
     [self syncUI];
 }
 
+- (void)deliverTranscript:(NSString *)text epoch:(uint64_t)epoch submittedAt:(double)submittedAt {
+    if (text.length == 0) {
+        [self finishTranscript:nil epoch:epoch];
+        return;
+    }
+    const NSTimeInterval budget = kSmartRewriteBudgetSeconds - (CACurrentMediaTime() - submittedAt);
+    if (![SmartRewrite isConfigured] || budget < kSmartRewriteMinimumAttemptSeconds) {
+        if ([SmartRewrite isConfigured]) {
+            NSLog(@"Dictate skipped smart format, %.0f ms left", budget * 1000.0);
+        }
+        [self finishTranscript:FormatDictation(text) epoch:epoch];
+        return;
+    }
+    [SmartRewrite rewriteText:text
+                       budget:budget
+                   completion:^(NSString *rewritten) {
+                       const double totalMs = (CACurrentMediaTime() - submittedAt) * 1000.0;
+                       if (rewritten.length > 0) {
+                           NSLog(@"Dictate paste via smart format in %.0f ms", totalMs);
+                           [self finishTranscript:rewritten epoch:epoch];
+                       } else {
+                           NSLog(@"Dictate paste via local format in %.0f ms", totalMs);
+                           [self finishTranscript:FormatDictation(text) epoch:epoch];
+                       }
+                   }];
+}
+
 - (void)finishTranscript:(NSString *)text epoch:(uint64_t)epoch {
     DictateActions actions = _machine.handle(MakeEvent(DictateEventType::TranscriptFinished, CACurrentMediaTime(), epoch));
     [self syncUI];
     if (actions.paste && text.length > 0) {
-        [self pasteText:FormatDictation(text)];
+        [self pasteText:text];
     }
 }
 
@@ -1155,6 +1196,7 @@ static CGEventRef DictateTapCallback(CGEventTapProxy proxy, CGEventType type, CG
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
+    [SmartRewrite warm];
     [self rebuildMenu:menu];
 }
 
@@ -1181,6 +1223,15 @@ static CGEventRef DictateTapCallback(CGEventTapProxy proxy, CGEventType type, CG
     NSMenuItem *modelItem = [[NSMenuItem alloc] initWithTitle:modelTitle action:nil keyEquivalent:@""];
     modelItem.enabled = NO;
     [menu addItem:modelItem];
+    NSMenuItem *smartItem = [[NSMenuItem alloc] initWithTitle:[SmartRewrite statusTitle] action:nil keyEquivalent:@""];
+    smartItem.enabled = NO;
+    [menu addItem:smartItem];
+    if (![SmartRewrite isConfigured]) {
+        NSString *keyTitle = [NSString stringWithFormat:@"Key: %@", [SmartRewrite keyFileDisplay]];
+        NSMenuItem *keyItem = [[NSMenuItem alloc] initWithTitle:keyTitle action:nil keyEquivalent:@""];
+        keyItem.enabled = NO;
+        [menu addItem:keyItem];
+    }
 
     [self addPermissionItemToMenu:menu title:[self microphoneTitle] settings:@"Privacy_Microphone" granted:[self microphoneGranted]];
     [self addPermissionItemToMenu:menu
@@ -1248,7 +1299,8 @@ int main(int argc, const char *argv[]) {
             if (std::strcmp(argv[i], "--self-test") == 0) {
                 const int machine = DictateMachineSelfTest();
                 const int format = DictationFormatSelfTest();
-                return (machine != 0 || format != 0) ? 1 : 0;
+                const int smart = SmartRewriteSelfTest();
+                return (machine != 0 || format != 0 || smart != 0) ? 1 : 0;
             }
         }
 

@@ -8,13 +8,15 @@ add_executable(${TARGET} MACOSX_BUNDLE
     dictate.mm
     DictationFormat.mm
     DictationFormat.h
+    SmartRewrite.mm
+    SmartRewrite.h
     WhisperEngine.mm
     WhisperEngine.h
 )
 
 # Compile the .mm sources with the C++ rule. Enabling the OBJCXX language from
 # this subdirectory leaves CMAKE_OBJCXX_COMPILE_OBJECT unset on CMake 4.
-set_source_files_properties(dictate.mm DictationFormat.mm WhisperEngine.mm PROPERTIES LANGUAGE CXX)
+set_source_files_properties(dictate.mm DictationFormat.mm SmartRewrite.mm WhisperEngine.mm PROPERTIES LANGUAGE CXX)
 
 include(DefaultTargetOptions)
 
